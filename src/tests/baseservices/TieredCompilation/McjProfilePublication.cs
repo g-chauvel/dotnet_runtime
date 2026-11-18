@@ -5,6 +5,8 @@ using System;
 using System.IO;
 using System.Runtime;
 using System.Runtime.CompilerServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Xunit;
 using TestLibrary;
 
@@ -15,6 +17,9 @@ public static class McjProfilePublication
     // without threads (browser, wasi), where ProcessorCount is 1: no profile is read or
     // written and there is nothing to assert.
     public static bool IsMulticoreJitEnabled => Environment.ProcessorCount >= 2;
+
+    // A privileged process can write a read-only file on Unix.
+    public static bool IsReadOnlyFileProtected => OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess;
 
     [ActiveIssue("No crossgen folder under Core_Root", typeof(Utilities), nameof(Utilities.IsNativeAot))]
     [ActiveIssue("No crossgen folder under Core_Root", TestPlatforms.Android)]
@@ -82,6 +87,81 @@ public static class McjProfilePublication
         Assert.Equal(Mode, File.GetUnixFileMode(profilePath));
     }
 
+    [ActiveIssue("No crossgen folder under Core_Root", typeof(Utilities), nameof(Utilities.IsNativeAot))]
+    [ActiveIssue("No crossgen folder under Core_Root", TestPlatforms.Android)]
+    [ConditionalFact(typeof(McjProfilePublication), nameof(IsMulticoreJitEnabled), nameof(IsReadOnlyFileProtected))]
+    public static void ReadOnlyProfileIsNotReplaced()
+    {
+        const string ProfileName = "readonly.mcj";
+        string profilePath = Path.Combine(Environment.CurrentDirectory, ProfileName);
+        if (File.Exists(profilePath))
+        {
+            File.SetAttributes(profilePath, FileAttributes.Normal);
+            File.Delete(profilePath);
+        }
+
+        ProfileOptimization.SetProfileRoot(Environment.CurrentDirectory);
+        ProfileOptimization.StartProfile(ProfileName);
+        RecordedInReadOnlyProfile();
+        ProfileOptimization.StartProfile(null);
+
+        byte[] recorded = File.ReadAllBytes(profilePath);
+        File.SetAttributes(profilePath, FileAttributes.ReadOnly);
+        try
+        {
+            ProfileOptimization.StartProfile(ProfileName);
+            ProfileOptimization.StartProfile(null);
+
+            Assert.Equal(recorded, File.ReadAllBytes(profilePath));
+            Assert.Empty(TempFiles(ProfileName));
+        }
+        finally
+        {
+            File.SetAttributes(profilePath, FileAttributes.Normal);
+        }
+    }
+
+    [ActiveIssue("No crossgen folder under Core_Root", typeof(Utilities), nameof(Utilities.IsNativeAot))]
+    [ActiveIssue("No crossgen folder under Core_Root", TestPlatforms.Android)]
+    [PlatformSpecific(TestPlatforms.Windows)] // Access control entries are those of Windows.
+    [ConditionalFact(typeof(McjProfilePublication), nameof(IsMulticoreJitEnabled))]
+    public static void ProfileDeniedWriteIsNotReplaced()
+    {
+        const string ProfileName = "denywrite.mcj";
+        string profilePath = Path.Combine(Environment.CurrentDirectory, ProfileName);
+        // Denying writes leaves the right to delete the file.
+        File.Delete(profilePath);
+
+        ProfileOptimization.SetProfileRoot(Environment.CurrentDirectory);
+        ProfileOptimization.StartProfile(ProfileName);
+        RecordedBeforeWriteDenied();
+        ProfileOptimization.StartProfile(null);
+
+        byte[] recorded = File.ReadAllBytes(profilePath);
+
+        // MoveFileExW needs only the right to delete the profile, which the directory grants.
+        var profile = new FileInfo(profilePath);
+        var denyWrite = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User, FileSystemRights.Write, AccessControlType.Deny);
+        FileSecurity security = profile.GetAccessControl();
+        security.AddAccessRule(denyWrite);
+        profile.SetAccessControl(security);
+        try
+        {
+            ProfileOptimization.StartProfile(ProfileName);
+            RecordedWhileWriteDenied();
+            ProfileOptimization.StartProfile(null);
+
+            Assert.Equal(recorded, File.ReadAllBytes(profilePath));
+            Assert.Empty(TempFiles(ProfileName));
+        }
+        finally
+        {
+            security = profile.GetAccessControl();
+            security.RemoveAccessRule(denyWrite);
+            profile.SetAccessControl(security);
+        }
+    }
+
     // The temp files of this process only: an earlier run that was killed may have left its own.
     private static string[] TempFiles(string profileName) =>
         Directory.GetFiles(Environment.CurrentDirectory, $"{profileName}.{Environment.ProcessId}.*.tmp");
@@ -103,6 +183,21 @@ public static class McjProfilePublication
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void RecordedAfterModeChange()
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordedInReadOnlyProfile()
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordedBeforeWriteDenied()
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordedWhileWriteDenied()
     {
     }
 }

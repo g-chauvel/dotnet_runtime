@@ -32,6 +32,7 @@
 #include <dn-stdio.h>
 
 #ifdef TARGET_UNIX
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif // TARGET_UNIX
@@ -141,6 +142,16 @@ void _MulticoreJitTrace(const char * format, ...)
 // so that a process that starts meanwhile reads one profile or the other, never a partly written
 // one. The helpers below take the paths in the form the file system calls of the platform expect.
 #ifdef TARGET_UNIX
+// rename() only needs write access to the directory, so it would replace a profile that this
+// process is not allowed to write, such as one made read-only to freeze it, which an in-place
+// write left alone.
+static bool IsProfileWritable(const char * profilePath)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    return (access(profilePath, W_OK) == 0) || (errno == ENOENT);
+}
+
 // x: fail rather than write to the temp file of another writer.
 static FILE * OpenTempFile(const char * tempPath)
 {
@@ -202,6 +213,30 @@ static void DeleteTempFile(const char * tempPath)
     remove(tempPath);
 }
 #else // TARGET_UNIX
+// MoveFileExW refuses a read-only file, but only needs the right to delete the profile, which the
+// directory also grants, so it would replace a profile whose access control list denies writing it,
+// which an in-place write left alone. Opening the profile for writing is refused in both cases.
+static bool IsProfileWritable(LPCWSTR profilePath)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_ANY;
+    }
+    CONTRACTL_END;
+
+    HANDLE hProfile = WszCreateFile(profilePath, FILE_WRITE_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hProfile == INVALID_HANDLE_VALUE)
+    {
+        return GetLastError() != ERROR_ACCESS_DENIED;
+    }
+
+    CloseHandle(hProfile);
+    return true;
+}
+
 // x: fail rather than write to the temp file of another writer. N: a process started meanwhile
 // must not inherit the handle, which would keep the temp file from being renamed or deleted.
 static FILE * OpenTempFile(LPCWSTR tempPath)
@@ -291,7 +326,7 @@ HRESULT MulticoreJitRecorder::WriteOutput()
         LPCWSTR profilePath = m_fullFileName.GetUnicode();
 #endif // TARGET_UNIX
 
-        FILE * fp = OpenTempFile(tempPath);
+        FILE * fp = IsProfileWritable(profilePath) ? OpenTempFile(tempPath) : nullptr;
         if (fp != nullptr)
         {
             CopyProfileOwnerAndMode(profilePath, fp);
