@@ -162,6 +162,42 @@ public static class McjProfilePublication
         }
     }
 
+    [ActiveIssue("No crossgen folder under Core_Root", typeof(Utilities), nameof(Utilities.IsNativeAot))]
+    [ActiveIssue("No crossgen folder under Core_Root", TestPlatforms.Android)]
+    [PlatformSpecific(TestPlatforms.Windows)] // rename() replaces an open file on Unix.
+    [ConditionalFact(typeof(McjProfilePublication), nameof(IsMulticoreJitEnabled))]
+    public static void ProfileHeldOpenIsNotReplaced()
+    {
+        const string ProfileName = "heldopen.mcj";
+        string profilePath = Path.Combine(Environment.CurrentDirectory, ProfileName);
+        File.Delete(profilePath);
+
+        ProfileOptimization.SetProfileRoot(Environment.CurrentDirectory);
+        ProfileOptimization.StartProfile(ProfileName);
+        RecordedBeforeProfileHeldOpen();
+        ProfileOptimization.StartProfile(null);
+
+        byte[] recorded = File.ReadAllBytes(profilePath);
+
+        // Without FileShare.Delete, MoveFileExW cannot replace the profile while it is open.
+        using (new FileStream(profilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            ProfileOptimization.StartProfile(ProfileName);
+            RecordedWhileProfileHeldOpen();
+            ProfileOptimization.StartProfile(null);
+        }
+
+        Assert.Equal(recorded, File.ReadAllBytes(profilePath));
+        Assert.Empty(TempFiles(ProfileName));
+
+        // The next session publishes once the profile is closed.
+        ProfileOptimization.StartProfile(ProfileName);
+        RecordedAfterProfileReleased();
+        ProfileOptimization.StartProfile(null);
+
+        Assert.NotEqual(recorded, File.ReadAllBytes(profilePath));
+    }
+
     // The temp files of this process only: an earlier run that was killed may have left its own.
     private static string[] TempFiles(string profileName) =>
         Directory.GetFiles(Environment.CurrentDirectory, $"{profileName}.{Environment.ProcessId}.*.tmp");
@@ -198,6 +234,21 @@ public static class McjProfilePublication
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void RecordedWhileWriteDenied()
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordedBeforeProfileHeldOpen()
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordedWhileProfileHeldOpen()
+    {
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordedAfterProfileReleased()
     {
     }
 }
